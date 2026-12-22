@@ -25,7 +25,7 @@ def debt_notice(role, debt_usd):
             f"私聊任意一位角色发送 bill，打开链接就能充值。充值时会先扣掉欠费，剩下的继续使用。")
 
 
-@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.2.1")
+@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.2.2")
 class LedgerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
