@@ -13,7 +13,7 @@ from astrbot.api.star import Context, Star, StarTools, register
 from .ledger_client import LedgerClient
 from .model_picker import (RESET_WORDS, ModelListError, command_arg, list_models, miss_text,
                            model_pages, pick_model)
-from .model_rules import find_model, set_model
+from .model_rules import SCOPE_ALIAS, find_model, set_model
 
 FORWARD_NAME = "话费小账本"
 
@@ -25,7 +25,7 @@ def debt_notice(role, debt_usd):
             f"私聊任意一位角色发送 bill，打开链接就能充值。充值时会先扣掉欠费，剩下的继续使用。")
 
 
-@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.1.0")
+@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.1.1")
 class LedgerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -270,22 +270,23 @@ class LedgerPlugin(Star):
         else:
             yield self.forward_result(event, "【系统提示】账本链接要私聊发哦，私聊发送 bill 就行。")
 
-    @filter.command("切换模型", alias={"聊天模型"})
+    @filter.command("cmodel", alias={"Cmodel", "CMODEL", "cModel", "CModel"})
     async def switch_model(self, event: AstrMessageEvent):
-        """自己换聊天模型：切换模型 [私聊/群聊/全部] 序号或名字，写“默认”恢复"""
+        """自己换聊天模型：cmodel [private/group/all] 序号或名字，写 default 恢复，范围和默认也认中文"""
         qq = str(event.get_sender_id() or "")
         if not qq:
             return
         gid = str(event.get_group_id() or "")
         p = self._wake_prefixes(event)[0] if gid else ""
-        text = command_arg(event.message_str, "切换模型", "聊天模型")
+        text = command_arg(event.message_str, "cmodel")
         scope = gid or "私聊"
         head, _, rest = text.partition(" ")
-        if head in ("私聊", "群聊", "全部"):
+        head = SCOPE_ALIAS.get(head.lower(), head)
+        if head in SCOPE_ALIAS.values():
             scope, text = head, rest.strip()
         where = "这个群" if scope == gid else {"全部": "所有地方"}.get(scope, scope)
 
-        if text in RESET_WORDS:
+        if text.lower() in RESET_WORDS:
             self._save_model_rule(qq, scope)
             yield self.forward_result(event, f"【系统提示】{where}的聊天模型已恢复默认，下一条消息开始生效。")
             return
@@ -300,10 +301,10 @@ class LedgerPlugin(Star):
             current = special or self._model_name(event)
             intro = (f"【系统提示】你在{'这个群' if gid else '私聊'}用的聊天模型：{current or '未知'}"
                      f"{'' if special else '（默认）'}\n\n"
-                     f"{p}切换模型 序号或名字：换成清单里的模型，只影响你自己在"
+                     f"{p}cmodel 序号或名字：换成清单里的模型，只影响你自己在"
                      f"{'这个群' if gid else '私聊'}的聊天\n"
-                     f"{p}切换模型 默认：恢复默认模型\n"
-                     f"想一次改多处，就在中间加上范围，比如 {p}切换模型 全部 1，范围可以写私聊、群聊、全部")
+                     f"{p}cmodel default：恢复默认模型\n"
+                     f"想一次改多处，就在中间加上范围，比如 {p}cmodel all 1，范围可以写 private（私聊）、group（群聊）、all（全部）")
             yield self.forward_result(event, intro, *model_pages(models, current))
             return
         model, found = pick_model(text, models)
@@ -367,14 +368,14 @@ class LedgerPlugin(Star):
             f"- 最多可以欠 ￥{debt:.2f}，欠到上限角色会暂时没法回复，充值时先扣欠费\n"
             "\n"
             "换模型（每个角色分开设置，只影响你自己）\n"
-            f"- {p}切换模型：查看正在用的聊天模型和可选清单\n"
-            f"- {p}切换模型 序号或名字：换聊天模型，按新模型的单价扣费\n"
-            f"- {p}切换模型 默认：恢复默认模型\n"
+            f"- {p}cmodel：查看正在用的聊天模型和可选清单\n"
+            f"- {p}cmodel 序号或名字：换聊天模型，按新模型的单价扣费\n"
+            f"- {p}cmodel default：恢复默认模型\n"
             "\n"
             "主动消息（每个角色分开设置）\n"
             f"- {p}关闭主动消息 / {p}开启主动消息：空闲时角色会不会主动找你\n"
             f"- {p}主动消息频率 高 / 中 / 低：调整主动消息的频率，默认中（注意指令的高/中/低前有空格）。\n"
-            f"- {p}主动消息模型：查看和更换主动消息用的模型，用法和切换模型一样\n"
+            f"- {p}amodel：查看和更换主动消息用的模型，用法和 cmodel 一样\n"
             f"- {p}关闭回复追发 / {p}开启回复追发：角色回复后会不会过一会儿再追一句，开启时私聊每条消息算2次，默认关闭。"
             f"{status_block}"
         )

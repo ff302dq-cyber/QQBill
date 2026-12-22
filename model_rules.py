@@ -2,14 +2,14 @@
 一行一条：QQ号 范围 模型名。同一个人有多条符合时，排在上面的优先。"""
 
 DEFAULT = "默认"  # 模型名写这个，表示这个范围不换模型
-_SCOPE_ALIAS = {"all": "全部", "private": "私聊", "group": "群聊"}
+SCOPE_ALIAS = {"all": "全部", "private": "私聊", "group": "群聊"}
 
 
 def _parse(line):
     parts = line.strip().split(None, 2)
     if len(parts) < 3:
         return None
-    return parts[0], _SCOPE_ALIAS.get(parts[1], parts[1]), parts[2].strip()
+    return parts[0], SCOPE_ALIAS.get(parts[1], parts[1]), parts[2].strip()
 
 
 def _applies(scope, group_id):
