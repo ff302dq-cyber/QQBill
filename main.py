@@ -11,8 +11,8 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .ledger_client import LedgerClient
-from .model_picker import (RESET_WORDS, ModelListError, command_arg, list_models, miss_text,
-                           model_pages, pick_model)
+from .model_picker import (RESET_WORDS, ModelListError, command_arg, cost_text, list_models,
+                           miss_text, model_pages, pick_model, with_price)
 from .model_rules import SCOPE_ALIAS, find_model, set_model
 
 FORWARD_NAME = "话费小账本"
@@ -25,7 +25,7 @@ def debt_notice(role, debt_usd):
             f"私聊任意一位角色发送 bill，打开链接就能充值。充值时会先扣掉欠费，剩下的继续使用。")
 
 
-@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.1.1")
+@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.2.0")
 class LedgerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -48,7 +48,8 @@ class LedgerPlugin(Star):
         sys.modules["astrbot_ledger"] = types.SimpleNamespace(
             client=self.client, notify=self._notify_insufficient,
             forward_result=self.forward_result, send_forward=self.send_forward,
-            billed_generate=self.billed_generate, billed_text_chat=self.billed_text_chat)
+            billed_generate=self.billed_generate, billed_text_chat=self.billed_text_chat,
+            selectable_models=lambda: self.config.get("selectable_models", ""))
         self.client.start()
         self._last_notice = {}
         logger.info(f"[账本] 已启动，角色={self.client.bot or '未命名'}，账本={self.client.url}")
@@ -291,29 +292,31 @@ class LedgerPlugin(Star):
             yield self.forward_result(event, f"【系统提示】{where}的聊天模型已恢复默认，下一条消息开始生效。")
             return
         try:
-            models = await list_models(self._provider(event), self.config.get("selectable_models", ""))
+            models, prices, missing = await list_models(self._provider(event), self.config.get("selectable_models", ""))
         except ModelListError as e:
             logger.warning(f"[账本] 获取模型清单失败: {e}")
             yield self.forward_result(event, "【系统提示】模型清单暂时拿不到，过一会儿再试试。")
             return
+        if missing:
+            logger.warning(f"[账本] 可选模型清单里有提供商没有的模型，已隐藏: {missing}")
         if not text:
             special = self._rule_model(event)
             current = special or self._model_name(event)
-            intro = (f"【系统提示】你在{'这个群' if gid else '私聊'}用的聊天模型：{current or '未知'}"
+            intro = (f"【系统提示】你在{'这个群' if gid else '私聊'}用的聊天模型：{with_price(current, prices) or '未知'}"
                      f"{'' if special else '（默认）'}\n\n"
                      f"{p}cmodel 序号或名字：换成清单里的模型，只影响你自己在"
                      f"{'这个群' if gid else '私聊'}的聊天\n"
                      f"{p}cmodel default：恢复默认模型\n"
                      f"想一次改多处，就在中间加上范围，比如 {p}cmodel all 1，范围可以写 private（私聊）、group（群聊）、all（全部）")
-            yield self.forward_result(event, intro, *model_pages(models, current))
+            yield self.forward_result(event, intro, *model_pages(models, prices, current))
             return
         model, found = pick_model(text, models)
         if not model:
-            yield self.forward_result(event, miss_text(text, found, models))
+            yield self.forward_result(event, miss_text(text, found, models, prices))
             return
         self._save_model_rule(qq, scope, model)
         yield self.forward_result(
-            event, f"【系统提示】{where}的聊天模型已换成 {model}，下一条消息开始生效，按这个模型的单价扣费。")
+            event, f"【系统提示】{where}的聊天模型已换成 {model}，下一条消息开始生效，{cost_text(model, prices)}。")
 
     def _save_model_rule(self, qq, scope, model=None):
         """直接改后台的专属模型规则，后台和对话框看到的始终是同一份"""
@@ -359,7 +362,7 @@ class LedgerPlugin(Star):
             f"- {p}billhelp：查看这份说明\n"
             "\n"
             "怎么计费\n"
-            f"- 角色每调用一次模型 ￥{price:.3f}\n"
+            f"- 角色每调用一次模型 ￥{price:.3f}，换过模型的按那个模型的单价算，发 {p}cmodel 能看到\n"
             "- 群聊一条消息算 1 次；私聊一条消息算 1 次（私聊开启回复追发时，私聊一条消息算2次，回复消息1次+判断是否追发消息1次）\n"
             "- 每发一张图多算 1 次（识别图片）；记忆整理类指令按实际调用次数算，聊天到特定轮数自动总结或手动生成记忆都会计费。\n"
             f"- 让角色互相说话（{p}tell名字 内容、{p}forw名字 内容）由发起的人付 1 次，之后角色之间的对话由公共钱包承担\n"
@@ -368,7 +371,7 @@ class LedgerPlugin(Star):
             f"- 最多可以欠 ￥{debt:.2f}，欠到上限角色会暂时没法回复，充值时先扣欠费\n"
             "\n"
             "换模型（每个角色分开设置，只影响你自己）\n"
-            f"- {p}cmodel：查看正在用的聊天模型和可选清单\n"
+            f"- {p}cmodel：查看正在用的聊天模型、可选清单和每次的价格\n"
             f"- {p}cmodel 序号或名字：换聊天模型，按新模型的单价扣费\n"
             f"- {p}cmodel default：恢复默认模型\n"
             "\n"
