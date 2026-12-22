@@ -11,6 +11,9 @@ from astrbot.api.provider import LLMResponse, ProviderRequest
 from astrbot.api.star import Context, Star, StarTools, register
 
 from .ledger_client import LedgerClient
+from .model_picker import (RESET_WORDS, ModelListError, command_arg, list_models, miss_text,
+                           model_pages, pick_model)
+from .model_rules import find_model, set_model
 
 FORWARD_NAME = "话费小账本"
 
@@ -22,7 +25,7 @@ def debt_notice(role, debt_usd):
             f"私聊任意一位角色发送 bill，打开链接就能充值。充值时会先扣掉欠费，剩下的继续使用。")
 
 
-@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.0.2")
+@register("astrbot_plugin_ledger", "firejunjun", "话费账本计费", "4.1.0")
 class LedgerPlugin(Star):
     def __init__(self, context: Context, config: AstrBotConfig):
         super().__init__(context)
@@ -51,14 +54,18 @@ class LedgerPlugin(Star):
         logger.info(f"[账本] 已启动，角色={self.client.bot or '未命名'}，账本={self.client.url}")
 
     # ---------- 工具 ----------
+    def _provider(self, event):
+        """当前窗口实际用的模型提供商"""
+        try:
+            return self.context.get_using_provider(umo=event.unified_msg_origin)
+        except TypeError:
+            return self.context.get_using_provider()
+        except Exception:
+            return None
+
     def _model_name(self, event):
         """当前窗口实际用的模型名（用 #model 切换过的也算），拿不到再用提供商ID"""
-        try:
-            p = self.context.get_using_provider(umo=event.unified_msg_origin)
-        except TypeError:
-            p = self.context.get_using_provider()
-        except Exception:
-            p = None
+        p = self._provider(event)
         if not p:
             return ""
         for getter in (lambda: p.get_model(), lambda: p.provider_config.get("id")):
@@ -72,19 +79,7 @@ class LedgerPlugin(Star):
 
     def _rule_model(self, event):
         """专属模型规则：某个QQ在私聊/群聊/某个群里固定用某个模型"""
-        qq = str(event.get_sender_id() or "")
-        gid = str(event.get_group_id() or "")
-        for line in str(self.config.get("model_rules", "") or "").splitlines():
-            parts = line.strip().split(None, 2)
-            if len(parts) < 3 or parts[0] != qq:
-                continue
-            scope, model = parts[1], parts[2].strip()
-            if (scope in ("全部", "all")
-                    or (scope in ("私聊", "private") and not gid)
-                    or (scope in ("群聊", "group") and gid)
-                    or scope == gid):
-                return model
-        return None
+        return find_model(self.config.get("model_rules", ""), event.get_sender_id(), event.get_group_id())
 
     # ---------- 折叠转发：系统消息和角色说话区分开 ----------
     def _node_chain(self, event: AstrMessageEvent, texts):
@@ -275,6 +270,56 @@ class LedgerPlugin(Star):
         else:
             yield self.forward_result(event, "【系统提示】账本链接要私聊发哦，私聊发送 bill 就行。")
 
+    @filter.command("切换模型", alias={"聊天模型"})
+    async def switch_model(self, event: AstrMessageEvent):
+        """自己换聊天模型：切换模型 [私聊/群聊/全部] 序号或名字，写“默认”恢复"""
+        qq = str(event.get_sender_id() or "")
+        if not qq:
+            return
+        gid = str(event.get_group_id() or "")
+        p = self._wake_prefixes(event)[0] if gid else ""
+        text = command_arg(event.message_str, "切换模型", "聊天模型")
+        scope = gid or "私聊"
+        head, _, rest = text.partition(" ")
+        if head in ("私聊", "群聊", "全部"):
+            scope, text = head, rest.strip()
+        where = "这个群" if scope == gid else {"全部": "所有地方"}.get(scope, scope)
+
+        if text in RESET_WORDS:
+            self._save_model_rule(qq, scope)
+            yield self.forward_result(event, f"【系统提示】{where}的聊天模型已恢复默认，下一条消息开始生效。")
+            return
+        try:
+            models = await list_models(self._provider(event), self.config.get("selectable_models", ""))
+        except ModelListError as e:
+            logger.warning(f"[账本] 获取模型清单失败: {e}")
+            yield self.forward_result(event, "【系统提示】模型清单暂时拿不到，过一会儿再试试。")
+            return
+        if not text:
+            special = self._rule_model(event)
+            current = special or self._model_name(event)
+            intro = (f"【系统提示】你在{'这个群' if gid else '私聊'}用的聊天模型：{current or '未知'}"
+                     f"{'' if special else '（默认）'}\n\n"
+                     f"{p}切换模型 序号或名字：换成清单里的模型，只影响你自己在"
+                     f"{'这个群' if gid else '私聊'}的聊天\n"
+                     f"{p}切换模型 默认：恢复默认模型\n"
+                     f"想一次改多处，就在中间加上范围，比如 {p}切换模型 全部 1，范围可以写私聊、群聊、全部")
+            yield self.forward_result(event, intro, *model_pages(models, current))
+            return
+        model, found = pick_model(text, models)
+        if not model:
+            yield self.forward_result(event, miss_text(text, found, models))
+            return
+        self._save_model_rule(qq, scope, model)
+        yield self.forward_result(
+            event, f"【系统提示】{where}的聊天模型已换成 {model}，下一条消息开始生效，按这个模型的单价扣费。")
+
+    def _save_model_rule(self, qq, scope, model=None):
+        """直接改后台的专属模型规则，后台和对话框看到的始终是同一份"""
+        self.config["model_rules"] = set_model(self.config.get("model_rules", ""), qq, scope, model)
+        self.config.save_config()
+        logger.info(f"[账本] {qq} 把{scope}的聊天模型改为 {model or '默认'}")
+
     @filter.command("billhelp", alias={"Billhelp", "BILLHELP", "billHelp"})
     async def billhelp(self, event: AstrMessageEvent):
         p = self._wake_prefixes(event)[0]
@@ -284,7 +329,7 @@ class LedgerPlugin(Star):
             price, debt, free = b.get("price", price), b.get("debt_limit", debt), b.get("free_daily", free)
         except Exception:
             pass
-        free_line = f"· 每人每天前 {free} 次调用免费\n" if free else ""
+        free_line = f"- 每人每天前 {free} 次调用免费\n" if free else ""
         status_block = ""
         am = sys.modules.get("astrbot_activemessage")
         if am and getattr(am, "status", None):
@@ -298,32 +343,39 @@ class LedgerPlugin(Star):
                 status_block = (
                     "\n\n"
                     f"你在{who}这里的当前设置（私聊）\n"
-                    f"· 主动消息：{'开启' if st['idle_on'] else '关闭'}，频率 {st['freq']}\n"
-                    f"· 回复追发：{fu}"
+                    f"- 主动消息：{'开启' if st['idle_on'] else '关闭'}，频率 {st['freq']}\n"
+                    f"- 回复追发：{fu}\n"
+                    f"- 主动消息模型：{st.get('model') or '默认'}"
                 )
             except Exception as e:
                 logger.debug(f"[账本] 读取主动消息设置失败: {e}")
         yield self.forward_result(event,
             "【系统提示】话费小账本使用说明\n"
-            f"群聊里的指令前面要加唤醒词「{p}」，私聊直接发送bill或billhelp。\n"
+            f"群聊里的指令前面要加唤醒词“{p}”，私聊直接发送bill或billhelp。\n"
             "\n"
             "查话费\n"
-            f"· {p}bill：查看话费、领取账本链接（群里发会送到小窗）\n"
-            f"· {p}billhelp：查看这份说明\n"
+            f"- {p}bill：查看话费、领取账本链接（群里发会送到小窗）\n"
+            f"- {p}billhelp：查看这份说明\n"
             "\n"
             "怎么计费\n"
-            f"· 角色每调用一次模型 ￥{price:.3f}\n"
-            "· 群聊一条消息算 1 次；私聊一条消息算 1 次（私聊开启回复追发时，私聊一条消息算2次，回复消息1次+判断是否追发消息1次）\n"
-            "· 每发一张图多算 1 次（识别图片）；记忆整理类指令按实际调用次数算，聊天到特定轮数自动总结或手动生成记忆都会计费。\n"
-            f"· 让角色互相说话（{p}tell名字 内容、{p}forw名字 内容）由发起的人付 1 次，之后角色之间的对话由公共钱包承担\n"
-            "· 塔罗、雷诺曼、六爻的解读和追问，戳一戳的回复，妙手空空的AI物品，各算 1 次；角色回复时挑小表情也算 1 次（话费不足时自动改成随机表情，不扣钱）\n"
+            f"- 角色每调用一次模型 ￥{price:.3f}\n"
+            "- 群聊一条消息算 1 次；私聊一条消息算 1 次（私聊开启回复追发时，私聊一条消息算2次，回复消息1次+判断是否追发消息1次）\n"
+            "- 每发一张图多算 1 次（识别图片）；记忆整理类指令按实际调用次数算，聊天到特定轮数自动总结或手动生成记忆都会计费。\n"
+            f"- 让角色互相说话（{p}tell名字 内容、{p}forw名字 内容）由发起的人付 1 次，之后角色之间的对话由公共钱包承担\n"
+            "- 塔罗、雷诺曼、六爻的解读和追问，戳一戳的回复，妙手空空的AI物品，各算 1 次；角色回复时挑小表情也算 1 次（话费不足时自动改成随机表情，不扣钱）\n"
             f"{free_line}"
-            f"· 最多可以欠 ￥{debt:.2f}，欠到上限角色会暂时没法回复，充值时先扣欠费\n"
+            f"- 最多可以欠 ￥{debt:.2f}，欠到上限角色会暂时没法回复，充值时先扣欠费\n"
+            "\n"
+            "换模型（每个角色分开设置，只影响你自己）\n"
+            f"- {p}切换模型：查看正在用的聊天模型和可选清单\n"
+            f"- {p}切换模型 序号或名字：换聊天模型，按新模型的单价扣费\n"
+            f"- {p}切换模型 默认：恢复默认模型\n"
             "\n"
             "主动消息（每个角色分开设置）\n"
-            f"· {p}关闭主动消息 / {p}开启主动消息：空闲时角色会不会主动找你\n"
-            f"· {p}主动消息频率 高 / 中 / 低：调整主动消息的频率，默认中（注意指令的高/中/低前有空格）。\n"
-            f"· {p}关闭回复追发 / {p}开启回复追发：角色回复后会不会过一会儿再追一句，开启时私聊每条消息算2次，默认关闭。"
+            f"- {p}关闭主动消息 / {p}开启主动消息：空闲时角色会不会主动找你\n"
+            f"- {p}主动消息频率 高 / 中 / 低：调整主动消息的频率，默认中（注意指令的高/中/低前有空格）。\n"
+            f"- {p}主动消息模型：查看和更换主动消息用的模型，用法和切换模型一样\n"
+            f"- {p}关闭回复追发 / {p}开启回复追发：角色回复后会不会过一会儿再追一句，开启时私聊每条消息算2次，默认关闭。"
             f"{status_block}"
         )
 
